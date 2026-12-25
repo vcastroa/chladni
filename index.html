@@ -12,6 +12,7 @@
   body { margin: 0; background: var(--paper); color: var(--ink); font: 14px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
   main { display: grid; grid-template-columns: minmax(0, auto) 300px; gap: 32px; justify-content: center; align-items: start; padding: 24px; min-height: 100vh; }
   #plate { display: block; position: sticky; top: 24px; width: min(calc(100vh - 48px), calc(100vw - 380px)); aspect-ratio: 1; border: 1px solid var(--ink); }
+  #plate.wide { aspect-ratio: 16 / 9; width: min(calc((100vh - 48px) * 16 / 9), calc(100vw - 380px)); }
   #plate.over { outline: 3px solid var(--ink); }
   #plate:fullscreen { background: var(--paper); border: 0; cursor: none; }
   h1 small { font-size: 13px; font-weight: 400; color: var(--mid); white-space: nowrap; }
@@ -42,7 +43,7 @@
   #msg { border: 1px solid var(--ink); padding: 8px 10px; margin: 0 0 14px; }
   @media (max-width: 780px) {
     main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 16px; }
-    #plate { position: static; width: min(100%, 75vh); margin-inline: auto; }
+    #plate, #plate.wide { position: static; width: min(100%, 75vh); margin-inline: auto; }
   }
 </style>
 </head>
@@ -51,7 +52,7 @@
   <canvas id="plate" role="img" aria-label="Placa con granos que se ordenan según el sonido"></canvas>
 
   <div>
-    <h1>Visualizador de Chladni <small>v01.01</small></h1>
+    <h1>Visualizador de Chladni <small>v01.02</small></h1>
     <p id="msg" role="status"></p>
 
     <section>
@@ -104,6 +105,13 @@
 
     <section>
       <h2>Imagen</h2>
+      <p id="tileLabel" style="margin:0 0 6px">Mosaico, en filas (tecla M)</p>
+      <div class="row" role="group" aria-labelledby="tileLabel" style="margin-bottom:8px">
+        <button data-rows="0" aria-pressed="true">No</button>
+        <button data-rows="1" aria-pressed="false">1</button>
+        <button data-rows="2" aria-pressed="false">2</button>
+        <button data-rows="3" aria-pressed="false">3</button>
+      </div>
       <button id="freeze" aria-pressed="false" style="width:100%">Congelar (tecla C)</button>
       <button id="full" style="width:100%; margin-top:8px">Pantalla completa (tecla F)</button>
       <div class="row" style="margin-top:8px">
@@ -111,7 +119,7 @@
         <button id="svg">SVG</button>
         <button id="rec" aria-pressed="false">Grabar</button>
       </div>
-      <p class="note" id="recInfo">PNG de 4096 × 4096. El video incluye el sonido.</p>
+      <p class="note" id="recInfo">PNG de 4096 × 4096, video de 1080 × 1080. El video incluye el sonido.</p>
     </section>
   </div>
 </main>
@@ -281,12 +289,12 @@ function stepGrains(dt, shake, kick) {
 const plate = $('plate');
 const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
 let gl = plate.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: false });
-let flat = null, uSize;
+let flat = null, uSize, uScale, uCenter;
 function initGL() {
   const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
   const pr = gl.createProgram();
   gl.attachShader(pr, sh(gl.VERTEX_SHADER,
-    'attribute vec2 p;uniform float r;uniform float m;varying float R;void main(){gl_Position=vec4(p.x*m,-p.y*m,0.,1.);R=r;gl_PointSize=2.*r+2.;}'));
+    'attribute vec2 p;uniform float r;uniform vec2 s;uniform vec2 o;varying float R;void main(){gl_Position=vec4(p.x*s.x+o.x,-p.y*s.y-o.y,0.,1.);R=r;gl_PointSize=2.*r+2.;}'));
   gl.attachShader(pr, sh(gl.FRAGMENT_SHADER,
     'precision mediump float;uniform vec3 c;varying float R;void main(){float d=length(gl_PointCoord-.5)*(2.*R+2.);gl_FragColor=vec4(c,clamp(R+.5-d,0.,1.));}'));
   gl.linkProgram(pr); gl.useProgram(pr);
@@ -294,7 +302,7 @@ function initGL() {
   gl.bufferData(gl.ARRAY_BUFFER, pos.byteLength, gl.DYNAMIC_DRAW);
   const loc = gl.getAttribLocation(pr, 'p');
   gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-  gl.uniform1f(gl.getUniformLocation(pr, 'm'), CFG.margin);
+  uScale = gl.getUniformLocation(pr, 's'); uCenter = gl.getUniformLocation(pr, 'o');
   gl.uniform3fv(gl.getUniformLocation(pr, 'c'), rgb(CFG.ink));
   uSize = gl.getUniformLocation(pr, 'r');
   gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -306,30 +314,59 @@ if (gl) {
   plate.addEventListener('webglcontextrestored', initGL);
 } else flat = plate.getContext('2d');
 
-function drawFlat(c, size) {
-  const r = CFG.radius * size;
-  c.fillStyle = CFG.paper; c.fillRect(0, 0, size, size);
+/* Mosaico: las figuras son periódicas, así que la placa se repite sin costuras y puede cubrir
+   cualquier proporción de pantalla. Cada copia usa menos granos pero más grandes: el grano se ve
+   igual que en la placa sola y dibujar cuesta casi lo mismo. */
+let rows = 0;
+function layout(w, h) {
+  if (!rows) {
+    const side = Math.min(w, h);
+    return { n: N, r: CFG.radius * side, half: side / 2 * CFG.margin, centers: [[w / 2, h / 2]] };
+  }
+  const side = h / rows, reach = Math.ceil((w / side - 1) / 2 - 1e-6), centers = [];
+  for (let j = 0; j < rows; j++) for (let i = -reach; i <= reach; i++) centers.push([w / 2 + i * side, (j + 0.5) * side]);
+  return { n: Math.ceil(N / rows ** 2), r: CFG.radius * h, half: side / 2, centers };
+}
+function drawFlat(c, w, h) {
+  const { n, r, half, centers } = layout(w, h);
+  c.fillStyle = CFG.paper; c.fillRect(0, 0, w, h);
   c.fillStyle = CFG.ink;
   // en tandas: un solo trazado con todos los granos sería muy lento
-  for (let s = 0; s < N * 2; s += 2000) {
+  for (const [cx, cy] of centers) for (let s = 0; s < n * 2; s += 2000) {
     c.beginPath();
-    for (let k = s, e = Math.min(s + 2000, N * 2); k < e; k += 2) {
-      const x = (pos[k] * CFG.margin + 1) / 2 * size, y = (pos[k + 1] * CFG.margin + 1) / 2 * size;
+    for (let k = s, e = Math.min(s + 2000, n * 2); k < e; k += 2) {
+      const x = cx + pos[k] * half, y = cy + pos[k + 1] * half;
       c.moveTo(x + r, y); c.arc(x, y, r, 0, 6.2832);
     }
     c.fill();
   }
 }
 function draw() {
-  const size = Math.max(200, Math.min(2048, Math.round(Math.min(plate.clientWidth, plate.clientHeight) * (devicePixelRatio || 1))));
-  if (plate.width !== size) plate.width = plate.height = size;
-  if (flat) return drawFlat(flat, size);
-  gl.viewport(0, 0, size, size);
+  const cw = plate.clientWidth, ch = plate.clientHeight, side = Math.min(cw, ch);
+  let w = rows ? cw : side, h = rows ? ch : side;
+  const scale = Math.min(devicePixelRatio || 1, (rows ? 2560 : 2048) / Math.max(w, h, 1));
+  w = Math.max(200, Math.round(w * scale)); h = Math.max(100, Math.round(h * scale));
+  if (plate.width !== w || plate.height !== h) { plate.width = w; plate.height = h; }
+  if (flat) return drawFlat(flat, w, h);
+  const { n, r, half, centers } = layout(w, h);
+  gl.viewport(0, 0, w, h);
   gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.uniform1f(uSize, Math.max(0.6, CFG.radius * size));
-  gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos.subarray(0, N * 2));
-  gl.drawArrays(gl.POINTS, 0, N);
+  gl.uniform1f(uSize, Math.max(0.6, r));
+  gl.uniform2f(uScale, half * 2 / w, half * 2 / h);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos.subarray(0, n * 2));
+  for (const [cx, cy] of centers) {
+    gl.uniform2f(uCenter, cx * 2 / w - 1, cy * 2 / h - 1);
+    gl.drawArrays(gl.POINTS, 0, n);
+  }
 }
+function setRows(v) {
+  rows = v;
+  plate.classList.toggle('wide', v > 0);
+  document.querySelectorAll('[data-rows]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.rows === v));
+  if (!recorder) $('recInfo').textContent = sizes();
+}
+const sizes = () => (rows ? 'PNG de 4096 × 2304, video de 1920 × 1080.' : 'PNG de 4096 × 4096, video de 1080 × 1080.') + ' El video incluye el sonido.';
+document.querySelectorAll('[data-rows]').forEach(b => b.onclick = () => setRows(+b.dataset.rows));
 
 /* ---------- Audio ---------- */
 let ac, analyser, sens, volume, recBus, spec, wave;
@@ -599,6 +636,7 @@ $('freeze').onclick = toggleFreeze;
 addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) toggleFreeze();
   if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) toggleFull();
+  if (e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) setRows((rows + 1) % 4);
 });
 
 /* ---------- Pantalla completa, sin que el equipo apague la pantalla ---------- */
@@ -626,19 +664,22 @@ function save(blob, ext) {
 }
 $('png').onclick = () => {
   const c = document.createElement('canvas');
-  c.width = c.height = CFG.pngSize;
-  drawFlat(c.getContext('2d'), CFG.pngSize);
+  c.width = CFG.pngSize; c.height = rows ? CFG.pngSize * 9 / 16 : CFG.pngSize;
+  drawFlat(c.getContext('2d'), c.width, c.height);
   c.toBlob(b => b ? save(b, 'png') : say('No se pudo crear la imagen.'), 'image/png');
 };
 $('svg').onclick = () => {
-  const n = Math.min(CFG.svgGrains, N), S = 1000;
-  const r = (CFG.radius * S * Math.sqrt(N / n)).toFixed(2); // menos granos, algo más grandes
-  const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${S} ${S}" width="${S}" height="${S}">`,
-    `<rect width="${S}" height="${S}" fill="${CFG.paper}"/>`, `<g fill="${CFG.ink}">`];
-  for (let k = 0; k < n * 2; k += 2)
-    out.push(`<circle cx="${((pos[k] * CFG.margin + 1) / 2 * S).toFixed(1)}" cy="${((pos[k + 1] * CFG.margin + 1) / 2 * S).toFixed(1)}" r="${r}"/>`);
-  out.push('</g></svg>');
-  save(new Blob([out.join('\n')], { type: 'image/svg+xml' }), 'svg');
+  const w = rows ? 1920 : 1000, h = rows ? 1080 : 1000, { n: all, r: size, half, centers } = layout(w, h);
+  const n = Math.min(CFG.svgGrains, all), r = (size * Math.sqrt(all / n)).toFixed(2); // menos granos, algo más grandes
+  const dots = [];
+  for (let k = 0; k < n * 2; k += 2) dots.push(`<circle cx="${(pos[k] * half).toFixed(1)}" cy="${(pos[k + 1] * half).toFixed(1)}" r="${r}"/>`);
+  const at = ([x, y]) => `${x.toFixed(2)} ${y.toFixed(2)}`;
+  // en mosaico, la placa se define una vez y se repite
+  const copies = centers.slice(1).map(c => `<use xlink:href="#placa" transform="translate(${at([c[0] - centers[0][0], c[1] - centers[0][1]])})"/>`);
+  save(new Blob([[`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">`,
+    `<rect width="${w}" height="${h}" fill="${CFG.paper}"/>`,
+    `<g id="placa" fill="${CFG.ink}"><g transform="translate(${at(centers[0])})">`, ...dots, '</g></g>', ...copies, '</svg>'].join('\n')],
+    { type: 'image/svg+xml' }), 'svg');
 };
 
 let recorder = null;
@@ -647,10 +688,13 @@ $('rec').onclick = () => {
   if (!window.MediaRecorder || !plate.captureStream) return say('Este navegador no permite grabar video desde la página.');
   initAudio(); // así la pista de sonido existe aunque se elija la fuente después
   const c = document.createElement('canvas');
-  c.width = c.height = CFG.videoSize;
+  c.height = CFG.videoSize; c.width = rows ? CFG.videoSize * 16 / 9 : CFG.videoSize;
   const x = c.getContext('2d', { alpha: false });
   x.imageSmoothingQuality = 'high';
-  const paint = () => x.drawImage(plate, 0, 0, c.width, c.height);
+  const paint = () => { // cubre el cuadro sin deformar, aunque la pantalla tenga otra proporción
+    const k = Math.min(plate.width / c.width, plate.height / c.height), sw = c.width * k, sh = c.height * k;
+    x.drawImage(plate, (plate.width - sw) / 2, (plate.height - sh) / 2, sw, sh, 0, 0, c.width, c.height);
+  };
   draw(); paint();
   const stream = c.captureStream(60);
   if (recBus) recBus.stream.getAudioTracks().forEach(t => stream.addTrack(t));
@@ -669,7 +713,7 @@ $('rec').onclick = () => {
       const mime = rec.mimeType || type || 'video/webm';
       if (parts.length) save(new Blob(parts, { type: mime }), mime.includes('mp4') ? 'mp4' : 'webm');
       $('rec').textContent = 'Grabar'; $('rec').setAttribute('aria-pressed', false);
-      $('recInfo').textContent = 'PNG de 4096 × 4096. El video incluye el sonido.';
+      $('recInfo').textContent = sizes();
     };
     rec.start(1000);
   } catch (e) { return say('No se pudo iniciar la grabación en este navegador.'); }
